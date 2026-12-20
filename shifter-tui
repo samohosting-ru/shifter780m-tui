@@ -715,9 +715,18 @@ def safe_add(scr, y, x, text, attr=0):
         pass
 
 
+def init_locale():
+    for loc in ("", "C.UTF-8", "C"):
+        try:
+            locale.setlocale(locale.LC_ALL, loc)
+            return
+        except locale.Error:
+            continue
+
+
 def main_curses():
     import curses
-    locale.setlocale(locale.LC_ALL, "")
+    init_locale()
     st = State()
     stop = threading.Event()
     journal_thread(st, stop, initial=True)
