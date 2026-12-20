@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Простой TUI-монитор shifter-780m: статус, prefill, decode, MTP, кэш engram, зависания."""
+import collections, ctypes, glob, locale, os, re, subprocess, sys, threading, time
+
+SERVICE = "shifter-780m"
+ENGRAM = "/opt/shifter-780m/models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+GPU_BUSY = "/sys/class/drm/card0/device/gpu_busy_percent"
+CGROUP = "/sys/fs/cgroup"
+HANG_TIMEOUT = float(os.environ.get("SHIFTER_TUI_HANG_TIMEOUT", "10"))
+# (warn, crit) в °C: жёлтый при >= warn, красный при >= crit
+TEMP_LIMITS = {
+    "cpu": (85.0, 95.0),   # k10temp Tctl, Tjmax ~100°C
+    "gpu": (80.0, 90.0),   # amdgpu edge
+    "ram": (55.0, 85.0),   # DDR5 SPD5118: temp1_max=55°C, temp1_crit=85°C
+    "nvme": (70.0, 85.0),  # NVMe Composite: temp1_max~85.8°C, temp1_crit~89.8°C
+}
+
+RE_PREFILL = re.compile(r"^prefill: (\d+)/(\d+) tokens \((\d+)%, ([\d.]+) tok/s, ([\d.]+)s, ETA ([\d.]+)s\)")
+RE_DECODE = re.compile(r"^decode: (\d+)/(\d+) tokens \(([\d.]+) tok/s, ([\d.]+)s(?:, spec ([\d.]+)/rnd \((\d+)/(\d+)\))?\)")
+RE_CHAT = re.compile(r"^chat: (\d+) prompt \((\d+) prefilled, ([\d.]+) s, ([^)]+)\), (\d+) out \(([\d.]+) s, ([\d.]+) tok/s(?:, spec ([\d.]+)/rnd \((\d+)/(\d+)\))?\)")
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+libc.mincore.restype = ctypes.c_int
+
+
+def engram_resident_mb():
+    try:
+        sz = os.path.getsize(ENGRAM)
+        fd = os.open(ENGRAM, os.O_RDONLY)
+        try:
+            addr = libc.mmap(None, sz, 1, 2, fd, 0)
+            if addr in (None, 0, ctypes.c_void_p(-1).value, 0xffffffffffffffff):
+                return -1.0
+            pages = (sz + 4095) // 4096
+            vec = (ctypes.c_ubyte * pages)()
+            if libc.mincore(addr, sz, vec) != 0:
+                libc.munmap(addr, sz)
+                return -1.0
+            resident = bytes(vec).count(1)
+            libc.munmap(addr, sz)
+            return resident * 4096 / 1048576.0
+        finally:
+            os.close(fd)
+    except Exception:
+        return -1.0
+
+
+def read_text(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def get_host_ip():
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2).stdout.split()
+        for ip in out:
+            if "." in ip and not ip.startswith("127."):
+                return ip
+        for ip in out:
+            if ":" not in ip:
+                return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def empty_max():
+    return {"cpu": None, "gpu": None, "ram": None, "ram_list": [], "nvme": None, "ppt": None}
+
+
+def seeded_max(st):
+    m = empty_max()
+    cur = {
+        "cpu": st.cpu_temp,
+        "gpu": st.gpu_temp,
+        "ram": max(st.ram_temps) if st.ram_temps else None,
+        "nvme": st.nvme_temp,
+        "ppt": st.gpu_power if st.gpu_power is not None else st.gpu_power_avg,
+    }
+    for k, v in cur.items():
+        if v is not None:
+            m[k] = v
+    if st.ram_temps:
+        m["ram_list"] = list(st.ram_temps)
+    return m
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.phase = "UNKNOWN"
+        self.prefill = None
+        self.decode = None
+        self.last = None
+        self.events = collections.deque(maxlen=16)
+        self.service = "unknown"
+        self.gpu = None
+        self.mem_cur = 0
+        self.mem_max = 64 * 1024 ** 3
+        self.file_cache = 0
+        self.engram_mb = -1.0
+        self.cpu_temp = None
+        self.gpu_temp = None
+        self.nvme_temp = None
+        self.gpu_power = None
+        self.gpu_power_avg = None
+        self.ram_temps = []
+        self.run_active = False
+        self.run_max = empty_max()
+        self.session_max = empty_max()
+        self.last_max = empty_max()
+        self.model = "qwen4-exl3-4.17bpw"
+        self.capacity = 131072
+        self.spec_k = 3
+        self.host_ip = get_host_ip()
+        self.bind_host = "0.0.0.0"
+        self.port = 8000
+        self.last_progress_ts = None
+        self.last_progress_time = None
+        self.net_stall = ""
+        self.restarting = False
+        self.notice = None
+        try:
+            txt = open("/etc/systemd/system/shifter-780m.service").read().replace("\\\n", " ")
+            mm = re.search(r"--model\s+(\S+)", txt)
+            if mm:
+                self.model = os.path.basename(mm.group(1).rstrip("\\"))
+            mm = re.search(r"--capacity\s+(\d+)", txt)
+            if mm:
+                self.capacity = int(mm.group(1))
+            mm = re.search(r"--spec-k\s+(\d+)", txt)
+            if mm:
+                self.spec_k = int(mm.group(1))
+            mm = re.search(r"--host\s+(\S+)", txt)
+            if mm:
+                self.bind_host = mm.group(1).strip("\\")
+            mm = re.search(r"--port\s+(\d+)", txt)
+            if mm:
+                self.port = int(mm.group(1))
+        except Exception:
+            pass
+
+
+def event_kind(msg):
+    if msg.startswith("prefill:"):
+        return "PREFILL"
+    if msg.startswith("decode:"):
+        return "DECODE"
+    if msg.startswith("chat:"):
+        return "CHAT"
+    if msg.startswith("cache:") or msg.startswith("session:") or msg.startswith("bg_compact:"):
+        return "CACHE"
+    if msg.startswith("engine:") or "retired worker" in msg or "restarted worker" in msg:
+        return "ENGINE"
+    if msg.startswith("serving ") or "starting server" in msg or "shifter-780m" in msg:
+        return "SERVICE"
+    if "HTTP/1.1" in msg:
+        return "HTTP"
+    if any(x in msg for x in ("vision:", "ple:", "qwen4 upload:", "exl3:", "vk:")):
+        return "ENGINE"
+    return "LOG"
+
+
+def blank_event(details="—"):
+    return {"tokens": "—", "speed": "—", "elapsed": "—", "mtp": "—", "details": details}
+
+
+def handle_line(st, line):
+    line = line.rstrip("\n")
+    if not line.strip():
+        return
+    now = time.time()
+    kind = event_kind(line)
+    ev = blank_event(line if kind not in ("PREFILL", "DECODE", "CHAT") else "—")
+    m = RE_PREFILL.match(line)
+    if m:
+        done, total, pct, tok_s, elapsed, eta = m.groups()
+        kind = "PREFILL"
+        st_ev = {"done": int(done), "total": int(total), "pct": int(pct),
+                 "tok_s": float(tok_s), "elapsed": float(elapsed)}
+        ev = {"tokens": f"{done}/{total} ({pct}%)", "speed": f"{tok_s}",
+              "elapsed": f"{elapsed}s", "mtp": "—", "details": "—"}
+        with st.lock:
+            if not st.run_active:
+                st.run_active = True
+                st.run_max = seeded_max(st)
+            st.phase = "PREFILL"
+            st.prefill = st_ev
+            st.decode = None
+            st.last_progress_ts = now
+            st.last_progress_time = time.strftime("%H:%M:%S", time.localtime(now))
+            st.events.append((time.strftime("%H:%M:%S", time.localtime(now)), kind, ev))
+        return
+    m = RE_DECODE.match(line)
+    if m:
+        emitted, mx, tok_s, elapsed, spec, acc, dr = m.groups()
+        kind = "DECODE"
+        e, tot, sp = int(emitted), int(mx), float(tok_s)
+        pct = (100.0 * e / tot) if tot else 0.0
+        mtp_s = f"{float(spec):.2f}/rnd {acc}/{dr}" if spec else "—"
+        ev = {"tokens": f"{emitted}/{mx} ({pct:.0f}%)", "speed": f"{tok_s}",
+              "elapsed": f"{elapsed}s", "mtp": mtp_s, "details": "—"}
+        st_dec = {"emitted": e, "max": tot, "tok_s": sp, "elapsed": float(elapsed),
+                  "spec": float(spec) if spec else None,
+                  "accepted": int(acc) if acc else 0, "drafted": int(dr) if dr else 0}
+        with st.lock:
+            if not st.run_active:
+                st.run_active = True
+                st.run_max = seeded_max(st)
+            st.phase = "DECODE"
+            st.decode = st_dec
+            st.last_progress_ts = now
+            st.last_progress_time = time.strftime("%H:%M:%S", time.localtime(now))
+            st.events.append((time.strftime("%H:%M:%S", time.localtime(now)), kind, ev))
+        return
+    m = RE_CHAT.match(line)
+    if m:
+        prompt, pref, pf_s, cache, out, dec_s, tok_s, spec, acc, dr = m.groups()
+        kind = "CHAT"
+        p, pf, pf_sec, o, dec_sec, gen_speed = int(prompt), int(pref), float(pf_s), int(out), float(dec_s), float(tok_s)
+        pf_vel = (pf / pf_sec) if pf_sec > 0 else 0.0
+        mtp_s = f"{float(spec):.2f}/rnd {acc}/{dr}" if spec else "—"
+        details = f"cache={cache}"
+        if "compact" in line:
+            details += " compact"
+        ev = {"tokens": f"p {p} / o {o}",
+              "speed": f"pf {pf_vel:.0f} / gen {gen_speed:.1f}",
+              "elapsed": f"pf {pf_sec:.2f}s / gen {dec_sec:.2f}s",
+              "mtp": mtp_s, "details": details}
+        st_last = {"prompt": p, "prefilled": pf, "prefill_s": pf_sec, "prefill_tok_s": pf_vel,
+                   "cache": cache, "out": o, "decode_s": dec_sec, "tok_s": gen_speed,
+                   "spec": float(spec) if spec else None,
+                   "accepted": int(acc) if acc else 0, "drafted": int(dr) if dr else 0}
+        with st.lock:
+            if st.run_active:
+                st.last_max = dict(st.run_max)
+            st.run_active = False
+            st.phase = "IDLE"
+            st.prefill = None
+            st.decode = None
+            st.last_progress_ts = None
+            st.last_progress_time = None
+            st.last = st_last
+            st.events.append((time.strftime("%H:%M:%S", time.localtime(now)), kind, ev))
+        return
+    with st.lock:
+        st.events.append((time.strftime("%H:%M:%S", time.localtime(now)), kind, ev))
+        if "starting server on" in line:
+            st.phase = "LOADING"
+            st.prefill = None
+            st.decode = None
+            st.last_progress_ts = None
+        elif line.startswith("serving ") and " on " in line:
+            mm = re.search(r"serving (\S+) on", line)
+            if mm:
+                st.model = mm.group(1)
+            st.phase = "IDLE"
+        elif line.startswith("chat: ") and ("client disconnected" in line or "preempted" in line):
+            if st.run_active:
+                st.last_max = dict(st.run_max)
+            st.run_active = False
+            st.phase = "IDLE"
+            st.prefill = None
+            st.decode = None
+            st.last_progress_ts = None
+
+
+def journal_thread(st, stop, initial=False):
+    if initial:
+        try:
+            out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "200", "-o", "cat"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                handle_line(st, line)
+        except Exception:
+            pass
+        return
+    while not stop.is_set():
+        try:
+            p = subprocess.Popen(["journalctl", "-u", SERVICE, "-f", "-n", "60", "-o", "cat"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 text=True, bufsize=1)
+            assert p.stdout is not None
+            for line in p.stdout:
+                if stop.is_set():
+                    break
+                handle_line(st, line)
+            try:
+                p.terminate()
+                p.wait(timeout=2)
+            except Exception:
+                p.kill()
+        except Exception:
+            pass
+        if not stop.is_set():
+            time.sleep(1.0)
+
+
+def read_sensors():
+    res = {"cpu_temp": None, "gpu_temp": None, "nvme_temp": None,
+           "gpu_power": None, "gpu_power_avg": None, "ram_temps": []}
+    try:
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            name = read_text(h + "/name")
+            if name == "k10temp":
+                v = read_text(h + "/temp1_input")
+                if v.lstrip("-").isdigit():
+                    res["cpu_temp"] = int(v) / 1000.0
+            elif name == "amdgpu":
+                v = read_text(h + "/temp1_input")
+                if v.lstrip("-").isdigit():
+                    res["gpu_temp"] = int(v) / 1000.0
+                v = read_text(h + "/power1_input")
+                if v.lstrip("-").isdigit() and int(v) > 0:
+                    res["gpu_power"] = int(v) / 1e6
+                v = read_text(h + "/power1_average")
+                if v.lstrip("-").isdigit() and int(v) > 0:
+                    res["gpu_power_avg"] = int(v) / 1e6
+            elif name == "nvme":
+                vals = []
+                for pp in glob.glob(h + "/temp*_input"):
+                    v = read_text(pp)
+                    if v.lstrip("-").isdigit():
+                        vals.append(int(v) / 1000.0)
+                if vals:
+                    res["nvme_temp"] = max(vals)
+            elif name == "spd5118":
+                v = read_text(h + "/temp1_input")
+                if v.lstrip("-").isdigit():
+                    res["ram_temps"].append(int(v) / 1000.0)
+    except Exception:
+        pass
+    return res
+
+
+def metrics_thread(st, stop):
+    last_engram = 0.0
+    while not stop.is_set():
+        active = "unknown"
+        try:
+            active = subprocess.run(["systemctl", "is-active", SERVICE], capture_output=True,
+                                    text=True, timeout=2).stdout.strip() or "unknown"
+        except Exception:
+            pass
+        gpu = None
+        txt = read_text(GPU_BUSY)
+        if txt.isdigit():
+            gpu = int(txt)
+        mem_cur = 0
+        mem_max = 64 * 1024 ** 3
+        file_cache = 0
+        try:
+            mem_cur = int(read_text(CGROUP + "/memory.current", "0") or 0)
+            mx = read_text(CGROUP + "/memory.max", "max")
+            if mx.isdigit():
+                mem_max = int(mx)
+            for ln in read_text(CGROUP + "/memory.stat").splitlines():
+                if ln.startswith("file "):
+                    file_cache = int(ln.split()[1])
+                    break
+        except Exception:
+            pass
+        net_stall = ""
+        try:
+            out = subprocess.run(["ss", "-tnH", "state", "established", "( sport = :8000 )"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            best = None
+            for ln in out.splitlines():
+                parts = ln.split()
+                if len(parts) >= 4:
+                    try:
+                        sendq = int(parts[1])
+                    except Exception:
+                        continue
+                    if sendq > 8192 and (best is None or sendq > best[0]):
+                        best = (sendq, parts[3])
+            if best is not None:
+                net_stall = f"{best[1]} Send-Q {best[0]/1024:.1f} KiB"
+        except Exception:
+            pass
+        sensors = read_sensors()
+        now = time.time()
+        if now - last_engram >= 5.0:
+            st.engram_mb = engram_resident_mb()
+            last_engram = now
+        ram_list = list(sensors["ram_temps"])
+        ram_max = max(ram_list) if ram_list else None
+        cur_max = {"cpu": sensors["cpu_temp"], "gpu": sensors["gpu_temp"],
+                   "ram": ram_max, "nvme": sensors["nvme_temp"],
+                   "ppt": sensors["gpu_power"] if sensors["gpu_power"] is not None else sensors["gpu_power_avg"]}
+        def upd(m):
+            for k, v in cur_max.items():
+                if v is not None and (m.get(k) is None or v > m[k]):
+                    m[k] = v
+            if ram_list:
+                old = m.get("ram_list")
+                if not isinstance(old, list) or len(old) != len(ram_list):
+                    m["ram_list"] = list(ram_list)
+                else:
+                    for i, v in enumerate(ram_list):
+                        if old[i] is None or v > old[i]:
+                            old[i] = v
+        with st.lock:
+            st.service = active
+            st.gpu = gpu
+            st.mem_cur = mem_cur
+            st.mem_max = mem_max
+            st.file_cache = file_cache
+            st.net_stall = net_stall
+            st.cpu_temp = sensors["cpu_temp"]
+            st.gpu_temp = sensors["gpu_temp"]
+            st.nvme_temp = sensors["nvme_temp"]
+            st.gpu_power = sensors["gpu_power"]
+            st.gpu_power_avg = sensors["gpu_power_avg"]
+            st.ram_temps = list(sensors["ram_temps"])
+            upd(st.session_max)
+            if st.run_active or st.phase in ("PREFILL", "DECODE"):
+                if not st.run_active:
+                    st.run_active = True
+                    st.run_max = seeded_max(st)
+                upd(st.run_max)
+        stop.wait(1.0)
+
+
+def phase_label(st, now=None):
+    if st.service not in ("active", "unknown"):
+        return "STOPPED"
+    if st.restarting:
+        return "RESTARTING"
+    if st.phase in ("PREFILL", "DECODE") and st.last_progress_ts:
+        if (now or time.time()) - st.last_progress_ts > HANG_TIMEOUT:
+            return "HUNG"
+    return {"PREFILL": "PREFILL", "DECODE": "DECODE", "LOADING": "LOADING", "IDLE": "IDLE"}.get(st.phase, "UNKNOWN")
+
+
+def progress_bar(pct, width=40):
+    pct = max(0, min(100, pct))
+    fill = int(round(pct * width / 100.0))
+    return "[" + "#" * fill + "-" * (width - fill) + f"] {pct:.0f}%"
+
+
+def request_restart(st):
+    with st.lock:
+        if st.restarting:
+            return
+        st.restarting = True
+        st.notice = ("Перезапуск сервиса...", time.time() + 120)
+
+    def worker():
+        ok = False
+        err = ""
+        try:
+            r = subprocess.run(["systemctl", "restart", SERVICE], capture_output=True,
+                               text=True, timeout=120)
+            ok = (r.returncode == 0)
+            err = (r.stderr or r.stdout).strip()[:120]
+        except Exception as e:
+            err = str(e)[:120]
+        with st.lock:
+            st.restarting = False
+            if ok:
+                st.notice = ("Сервис перезапущен, модель загружается...", time.time() + 15)
+                st.phase = "LOADING"
+                st.prefill = None
+                st.decode = None
+                st.last_progress_ts = None
+            else:
+                st.notice = (f"Ошибка перезапуска: {err}", time.time() + 20)
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def lines_for(st):
+    now = time.time()
+    with st.lock:
+        raw_phase = st.phase
+        phase = phase_label(st, now)
+        p = dict(st.prefill) if st.prefill else None
+        d = dict(st.decode) if st.decode else None
+        last = dict(st.last) if st.last else None
+        events = list(st.events)
+        service = st.service
+        gpu = st.gpu
+        mem_cur, mem_max = st.mem_cur, st.mem_max
+        file_cache = st.file_cache
+        engram_mb = st.engram_mb
+        model, capacity, spec_k = st.model, st.capacity, st.spec_k
+        host_ip, bind_host, port = st.host_ip, st.bind_host, st.port
+        last_progress_ts = st.last_progress_ts
+        last_progress_time = st.last_progress_time
+        net_stall = st.net_stall
+        cpu_temp = st.cpu_temp
+        gpu_temp = st.gpu_temp
+        nvme_temp = st.nvme_temp
+        gpu_power = st.gpu_power
+        gpu_power_avg = st.gpu_power_avg
+        ram_temps = list(st.ram_temps)
+        run_max = dict(st.run_max)
+        session_max = dict(st.session_max)
+        last_max = dict(st.last_max)
+        notice = st.notice
+    def fmt_max(m):
+        vals = []
+        for key, label, unit in (("cpu", "CPU", "°C"), ("gpu", "GPU", "°C")):
+            v = m.get(key)
+            vals.append(f"{label} {v:.1f}{unit}" if v is not None else f"{label} n/a")
+        rl = [v for v in (m.get("ram_list") or []) if v is not None]
+        if rl:
+            vals.append("RAM " + "/".join(f"{v:.1f}°C" for v in rl))
+        else:
+            v = m.get("ram")
+            vals.append(f"RAM {v:.1f}°C" if v is not None else "RAM n/a")
+        for key, label, unit in (("nvme", "NVMe", "°C"), ("ppt", "iGPU PPT", "W")):
+            v = m.get(key)
+            vals.append(f"{label} {v:.1f}{unit}" if v is not None else f"{label} n/a")
+        return " | ".join(vals)
+
+    lines = []
+    hdr = f" SHIFTER-780M  |  STATUS: {phase}  |  MODEL: {model}  |  CTX: {capacity}  |  MTP K={spec_k} "
+    gpu_s = f"{gpu}%" if gpu is not None else "n/a"
+    mem_s = f"{mem_cur/1024**3:.1f}/{mem_max/1024**3:.1f} GiB"
+    engram_s = f"{engram_mb:.0f} MiB" if engram_mb >= 0 else "n/a"
+    now_s = time.strftime("%H:%M:%S")
+    connect_host = host_ip if bind_host in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0", "") else bind_host
+    endpoint_line = f" ENDPOINT: http://{connect_host}:{port}/v1   |   локально: http://127.0.0.1:{port}/v1   |   OpenAI-compatible API"
+    lines.append(("endpoint", endpoint_line))
+    lines.append(("header", hdr))
+    lines.append(("metrics", f" service: {service}  |  GPU: {gpu_s}  |  RAM: {mem_s}  |  ENGRAM cache: {engram_s}  |  FS cache: {file_cache/1024**3:.1f} GiB  |  {now_s}"))
+    def level_for(key, v):
+        if v is None:
+            return "normal"
+        warn, crit = TEMP_LIMITS.get(key, (85.0, 95.0))
+        if v >= crit:
+            return "crit"
+        if v >= warn:
+            return "warn"
+        return "normal"
+
+    def temp_segments(key, label, v, width):
+        body = f"{v:5.1f}°C" if v is not None else f"{'n/a':>7}"
+        pad = max(0, width - len(label) - 1 - len(body))
+        return [(f"{label} ", "normal"), (body, level_for(key, v)), (" " * pad, "normal")]
+
+    def ram_segments(vals, width):
+        vals = [v for v in (vals or []) if v is not None]
+        segs = [("RAM ", "normal")]
+        if vals:
+            for i, v in enumerate(vals):
+                if i:
+                    segs.append(("/", "normal"))
+                segs.append((f"{v:.1f}°C", level_for("ram", v)))
+            used = 4 + sum(len(t) for t, _ in segs[1:])
+        else:
+            segs.append((f"{'n/a':>7}", "normal"))
+            used = 4 + 7
+        segs.append((" " * max(0, width - used), "normal"))
+        return segs
+
+    def build_line(segments):
+        return "".join(t for t, _ in segments), segments
+
+    def sensor_row(prefix, cpu, gpu, rams, nvme, pwr_text):
+        segs = [(prefix, "normal")]
+        segs += temp_segments("cpu", "CPU", cpu, 12) + [(" | ", "normal")]
+        segs += temp_segments("gpu", "GPU", gpu, 12) + [(" | ", "normal")]
+        segs += ram_segments(rams, 18) + [(" | ", "normal")]
+        segs += temp_segments("nvme", "NVMe", nvme, 13) + [(" | iGPU PPT: ", "normal"), (pwr_text, "normal")]
+        return build_line(segs)
+
+    if gpu_power is not None and gpu_power_avg is not None:
+        pwr = f"{gpu_power:.1f} W (avg {gpu_power_avg:.1f} W)"
+    elif gpu_power_avg is not None:
+        pwr = f"avg {gpu_power_avg:.1f} W"
+    elif gpu_power is not None:
+        pwr = f"{gpu_power:.1f} W"
+    else:
+        pwr = "n/a"
+    max_ppt = session_max.get("ppt")
+    max_pwr = f"{max_ppt:.1f} W" if max_ppt is not None else "n/a"
+
+    cur_text, cur_spans = sensor_row(" темп: ", cpu_temp, gpu_temp, ram_temps, nvme_temp, pwr)
+    lines.append(("sensor_line", cur_text, cur_spans))
+
+    max_ram_vals = session_max.get("ram_list") or ([session_max.get("ram")] if session_max.get("ram") is not None else [])
+    max_text, max_spans = sensor_row(" макс: ", session_max.get("cpu"), session_max.get("gpu"),
+                                     max_ram_vals, session_max.get("nvme"), max_pwr)
+    lines.append(("sensor_line", max_text, max_spans))
+
+    def pwr_str(m):
+        v = m.get("ppt")
+        return f"{v:.1f} W" if v is not None else "n/a"
+
+    def run_sensor_lines():
+        c_text, c_spans = sensor_row(" ТЕМП СЕЙЧАС    : ", cpu_temp, gpu_temp, ram_temps, nvme_temp, pwr)
+        m_rams = run_max.get("ram_list") or ([run_max.get("ram")] if run_max.get("ram") is not None else [])
+        m_text, m_spans = sensor_row(" МАКС ЗА ЗАПРОС : ", run_max.get("cpu"), run_max.get("gpu"),
+                                     m_rams, run_max.get("nvme"), pwr_str(run_max))
+        return [("sensor_line", c_text, c_spans), ("sensor_line", m_text, m_spans)]
+    if notice and notice[1] > now:
+        lines.append(("notice", f" ! {notice[0]}"))
+    lines.append(("sep", "-" * 100))
+    lines.append(("section", " ТЕКУЩАЯ РАБОТА"))
+    if phase == "HUNG":
+        age = (now - last_progress_ts) if last_progress_ts else 0.0
+        lines.append(("phase_hung", f" СОСТОЯНИЕ : HUNG — сервис завис / нет прогресса {age:.0f} s (фаза была {raw_phase})"))
+        if raw_phase == "PREFILL" and p:
+            pct = p.get("pct", 0)
+            lines.append(("detail", f" ТОКЕНЫ    : {p['done']}/{p['total']} ({pct}%)  {progress_bar(pct)}"))
+            lines.append(("detail", f" СКОРОСТЬ  : {p['tok_s']:.0f} tok/s     ПРОШЛО: {p['elapsed']:.1f} s"))
+        elif raw_phase == "DECODE" and d:
+            pct = (100.0 * d["emitted"] / d["max"]) if d["max"] else 0.0
+            lines.append(("detail", f" ТОКЕНЫ    : {d['emitted']}/{d['max']} ({pct:.0f}%)  {progress_bar(pct)}"))
+            lines.append(("detail", f" СКОРОСТЬ  : {d['tok_s']:.1f} tok/s     ПРОШЛО: {d['elapsed']:.1f} s"))
+            if d.get("spec") is not None:
+                acc_pct = 100.0 * d["accepted"] / d["drafted"] if d["drafted"] else 0.0
+                lines.append(("detail", f" MTP       : {d['spec']:.2f} tok/round (принято {d['accepted']} / предложено {d['drafted']}, {acc_pct:.1f}%)"))
+        lines.append(("detail", f" ПОСЛЕДНИЙ ОТЧЁТ : {last_progress_time or '—'} ({age:.0f} s назад)"))
+        lines.append(("detail", f" ДИАГНОСТИКА : GPU {gpu_s}  |  TCP Send-Q: {net_stall or 'нет'}"))
+        lines.extend(run_sensor_lines())
+        lines.append(("detail", " ДЕЙСТВИЕ  : нажми R (или F5) для перезапуска сервиса"))
+    elif phase == "RESTARTING":
+        lines.append(("phase_loading", " СОСТОЯНИЕ : RESTARTING — перезапуск сервиса..."))
+    elif phase == "PREFILL" and p:
+        lines.append(("phase_prefill", " СОСТОЯНИЕ : PREFILL (обработка промпта)"))
+        lines.append(("detail", f" ТОКЕНЫ    : {p['done']}/{p['total']} ({p['pct']}%)  {progress_bar(p['pct'])}"))
+        lines.append(("detail", f" СКОРОСТЬ  : {p['tok_s']:.0f} tok/s"))
+        lines.append(("detail", f" ПРОШЛО    : {p['elapsed']:.1f} s"))
+        lines.append(("detail", " MTP       : —"))
+        lines.extend(run_sensor_lines())
+    elif phase == "DECODE":
+        if d:
+            pct = (100.0 * d["emitted"] / d["max"]) if d["max"] else 0.0
+            lines.append(("phase_decode", " СОСТОЯНИЕ : DECODE (генерация)"))
+            lines.append(("detail", f" ТОКЕНЫ    : {d['emitted']}/{d['max']} ({pct:.0f}%)  {progress_bar(pct)}"))
+            lines.append(("detail", f" СКОРОСТЬ  : {d['tok_s']:.1f} tok/s"))
+            lines.append(("detail", f" ПРОШЛО    : {d['elapsed']:.1f} s"))
+            if d.get("spec") is not None:
+                acc_pct = 100.0 * d["accepted"] / d["drafted"] if d["drafted"] else 0.0
+                lines.append(("detail", f" MTP       : {d['spec']:.2f} tok/round (принято {d['accepted']} / предложено {d['drafted']}, {acc_pct:.1f}%)"))
+            else:
+                lines.append(("detail", " MTP       : —"))
+            lines.extend(run_sensor_lines())
+        else:
+            lines.append(("phase_decode", " СОСТОЯНИЕ : DECODE (генерация запущена, ждём первый отчёт)"))
+            lines.extend(run_sensor_lines())
+    elif phase == "IDLE":
+        lines.append(("phase_idle", " СОСТОЯНИЕ : IDLE — движок свободен, ожидает запрос"))
+        lines.append(("detail", " ТОКЕНЫ    : —     СКОРОСТЬ: —     ПРОШЛО: —     MTP: —"))
+    elif phase == "LOADING":
+        lines.append(("phase_loading", " СОСТОЯНИЕ : LOADING — загрузка модели / прогрев engram..."))
+    elif phase == "STOPPED":
+        lines.append(("phase_stopped", " СОСТОЯНИЕ : STOPPED — сервис shifter-780m не запущен"))
+    else:
+        lines.append(("detail", " Нет данных о текущей фазе"))
+    lines.append(("sep", "-" * 100))
+    lines.append(("section", " ПОСЛЕДНИЙ ЗАВЕРШЁННЫЙ ЗАПРОС"))
+    if last:
+        lines.append(("detail", f" PROMPT    : {last['prompt']} токенов (prefilled {last['prefilled']}, cache={last['cache']})"))
+        lines.append(("detail", f" PREFILL   : {last['prefill_s']:.2f} s -> {last['prefill_tok_s']:.0f} tok/s"))
+        lines.append(("detail", f" ГЕНЕРАЦИЯ : {last['out']} токенов за {last['decode_s']:.2f} s -> {last['tok_s']:.1f} tok/s"))
+        if last.get("spec") is not None:
+            acc_pct = 100.0 * last["accepted"] / last["drafted"] if last["drafted"] else 0.0
+            lines.append(("detail", f" MTP       : {last['spec']:.2f} tok/round (принято {last['accepted']} / предложено {last['drafted']}, {acc_pct:.1f}%)"))
+        else:
+            lines.append(("detail", " MTP       : —"))
+        if any(v is not None for v in last_max.values()):
+            lm_rams = last_max.get("ram_list") or ([last_max.get("ram")] if last_max.get("ram") is not None else [])
+            t_text, t_spans = sensor_row(" МАКС T    : ", last_max.get("cpu"), last_max.get("gpu"),
+                                         lm_rams, last_max.get("nvme"), pwr_str(last_max))
+            lines.append(("sensor_line", t_text, t_spans))
+        else:
+            lines.append(("detail", " МАКС T    : нет данных (монитор запущен после запроса)"))
+    else:
+        lines.append(("detail", " Пока нет завершённых запросов"))
+    lines.append(("sep", "-" * 100))
+    lines.append(("section", " ПОСЛЕДНИЕ СОБЫТИЯ (journalctl -u shifter-780m)"))
+    fmt = " {:<8}  {:<7}  {:<18}  {:<18}  {:<21}  {:<21}  {}"
+    lines.append(("event_header", fmt.format("ВРЕМЯ", "ТИП", "ТОКЕНЫ", "СКОРОСТЬ tok/s", "ПРОШЛО", "MTP ср/rnd", "ДЕТАЛИ / СОБЫТИЕ")))
+    for ts, kind, ev in events:
+        lines.append(("event", fmt.format(ts, kind, ev["tokens"], ev["speed"], ev["elapsed"], ev["mtp"], ev["details"])))
+    return lines
+
+
+def once():
+    st = State()
+    journal_thread(st, threading.Event(), initial=True)
+    stop = threading.Event()
+    t = threading.Thread(target=metrics_thread, args=(st, stop), daemon=True)
+    t.start()
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        with st.lock:
+            if st.service != "unknown" and st.engram_mb >= 0:
+                break
+        time.sleep(0.1)
+    stop.set()
+    for entry in lines_for(st):
+        print(entry[1])
+    return 0
+
+
+def safe_add(scr, y, x, text, attr=0):
+    try:
+        h, w = scr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w:
+            return
+        scr.addnstr(y, x, text, max(0, w - x - 1), attr)
+    except curses.error:
+        pass
+
+
+def main_curses():
+    import curses
+    locale.setlocale(locale.LC_ALL, "")
+    st = State()
+    stop = threading.Event()
+    journal_thread(st, stop, initial=True)
+    threading.Thread(target=journal_thread, args=(st, stop), daemon=True).start()
+    threading.Thread(target=metrics_thread, args=(st, stop), daemon=True).start()
+
+    def run(scr):
+        curses.curs_set(0)
+        scr.nodelay(True)
+        scr.timeout(250)
+        colors = curses.has_colors()
+        if colors:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(2, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+            curses.init_pair(3, curses.COLOR_GREEN, curses.COLOR_BLACK)
+            curses.init_pair(4, curses.COLOR_CYAN, curses.COLOR_BLACK)
+            curses.init_pair(5, curses.COLOR_RED, curses.COLOR_BLACK)
+            curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        while True:
+            ch = scr.getch()
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            if ch in (ord("R"), curses.KEY_F5):
+                request_restart(st)
+            scr.erase()
+            lines = lines_for(st)
+            for i, entry in enumerate(lines):
+                if i >= curses.LINES - 1:
+                    break
+                kind, text = entry[0], entry[1]
+                spans = entry[2] if len(entry) > 2 else None
+                if spans is not None:
+                    x = 0
+                    for seg, level in spans:
+                        lvl_attr = 0
+                        if level == "warn":
+                            lvl_attr = (curses.color_pair(2) | curses.A_BOLD) if colors else curses.A_BOLD
+                        elif level == "crit":
+                            lvl_attr = (curses.color_pair(5) | curses.A_BOLD) if colors else curses.A_BOLD
+                        safe_add(scr, i, x, seg, lvl_attr)
+                        x += len(seg)
+                    continue
+                attr = 0
+                if kind == "endpoint" and colors:
+                    attr = curses.color_pair(3) | curses.A_BOLD
+                elif kind == "endpoint":
+                    attr = curses.A_BOLD
+                elif kind == "header" and colors:
+                    attr = curses.color_pair(1) | curses.A_BOLD
+                elif kind in ("metrics", "section"):
+                    attr = curses.A_BOLD
+                elif kind == "metrics_hot" and colors:
+                    attr = curses.color_pair(5) | curses.A_BOLD
+                elif kind == "metrics_hot":
+                    attr = curses.A_BOLD
+                elif kind == "metrics2":
+                    attr = curses.A_DIM
+                elif kind == "metrics_max":
+                    attr = curses.A_DIM
+                elif kind == "notice" and colors:
+                    attr = curses.color_pair(2) | curses.A_BOLD
+                elif kind == "phase_prefill" and colors:
+                    attr = curses.color_pair(2) | curses.A_BOLD
+                elif kind == "phase_decode" and colors:
+                    attr = curses.color_pair(3) | curses.A_BOLD
+                elif kind == "phase_hung" and colors:
+                    attr = curses.color_pair(5) | curses.A_BOLD
+                elif kind == "phase_idle" and colors:
+                    attr = curses.color_pair(4)
+                elif kind == "phase_stopped" and colors:
+                    attr = curses.color_pair(5) | curses.A_BOLD
+                elif kind == "event_header" and colors:
+                    attr = curses.color_pair(6) | curses.A_BOLD
+                elif kind == "event_header":
+                    attr = curses.A_UNDERLINE | curses.A_BOLD
+                elif kind == "event":
+                    attr = curses.A_DIM
+                safe_add(scr, i, 0, text, attr)
+            safe_add(scr, curses.LINES - 1, 0, " q — выход | R / F5 — перезапустить сервис | обновление 4 раза/с", curses.A_REVERSE if colors else curses.A_DIM)
+            scr.refresh()
+    try:
+        curses.wrapper(run)
+    finally:
+        stop.set()
+    return 0
+
+
+if __name__ == "__main__":
+    if "--once" in sys.argv:
+        sys.exit(once())
+    try:
+        sys.exit(main_curses())
+    except KeyboardInterrupt:
+        sys.exit(0)

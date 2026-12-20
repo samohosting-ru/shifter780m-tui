@@ -1,0 +1,55 @@
+--- a/serve.py
++++ b/serve.py
+@@ -1004,6 +1004,20 @@
+         self.call(op="begin", stop=list(self.eos), **sampling)
+         emitted = rounds = accepted = drafted = 0
+         use_spec = self.spec_k > 0 and allow_spec
++        dec_t0 = time.time()
++        dec_last = dec_t0
++
++        def dec_progress():
++            nonlocal dec_last
++            now = time.time()
++            if now - dec_last < 0.5:
++                return
++            el = max(1e-6, now - dec_t0)
++            spec = (f", spec {emitted / rounds:.2f}/rnd ({accepted}/{drafted})"
++                    if rounds and drafted else "")
++            sys.stderr.write(f"decode: {emitted}/{max_tokens} tokens ({emitted / el:.1f} tok/s, {el:.1f}s{spec})\n")
++            sys.stderr.flush()
++            dec_last = now
+ 
+         def spec_round(cap):
+             nonlocal rounds, accepted, drafted
+@@ -1025,6 +1039,7 @@
+                 if use_spec and force is None and left >= 2:
+                     for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
+                         emitted += 1
++                        dec_progress()
+                         yield tok, c
+                         if not c:
+                             return
+@@ -1033,6 +1048,7 @@
+                     if msg["consumed"]:
+                         self.tokens.append(msg["tok"])
+                     emitted += 1
++                    dec_progress()
+                     yield msg["tok"], msg["consumed"]
+                     if not msg["consumed"]:
+                         return
+@@ -1042,6 +1058,7 @@
+             while emitted < max_tokens:
+                 for tok, c in spec_round(max_tokens - emitted):
+                     emitted += 1
++                    dec_progress()
+                     yield (tok, c) if reasoning_budget is not None else tok
+                     if not c:
+                         return
+@@ -1051,6 +1068,7 @@
+                 if msg["consumed"]:
+                     self.tokens.append(msg["tok"])
+                 emitted += 1
++                dec_progress()
+                 item = (msg["tok"], msg["consumed"]) if reasoning_budget is not None else msg["tok"]
+                 yield item
+                 if not msg["consumed"]:
