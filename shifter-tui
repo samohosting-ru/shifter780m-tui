@@ -451,7 +451,7 @@ def request_restart(st):
         if st.restarting:
             return
         st.restarting = True
-        st.notice = ("Перезапуск сервиса...", time.time() + 120)
+        st.notice = ("Перезапуск LLM-движка (shifter-780m)...", time.time() + 120)
 
     def worker():
         ok = False
@@ -466,13 +466,13 @@ def request_restart(st):
         with st.lock:
             st.restarting = False
             if ok:
-                st.notice = ("Сервис перезапущен, модель загружается...", time.time() + 15)
+                st.notice = ("LLM-движок (shifter-780m) перезапущен, модель загружается...", time.time() + 15)
                 st.phase = "LOADING"
                 st.prefill = None
                 st.decode = None
                 st.last_progress_ts = None
             else:
-                st.notice = (f"Ошибка перезапуска: {err}", time.time() + 20)
+                st.notice = (f"Ошибка перезапуска LLM-движка (shifter-780m): {err}", time.time() + 20)
     threading.Thread(target=worker, daemon=True).start()
 
 
@@ -623,9 +623,9 @@ def lines_for(st):
         lines.append(("detail", f" ПОСЛЕДНИЙ ОТЧЁТ : {last_progress_time or '—'} ({age:.0f} s назад)"))
         lines.append(("detail", f" ДИАГНОСТИКА : GPU {gpu_s}  |  TCP Send-Q: {net_stall or 'нет'}"))
         lines.extend(run_sensor_lines())
-        lines.append(("detail", " ДЕЙСТВИЕ  : нажми R (или F5) для перезапуска сервиса"))
+        lines.append(("detail", " ДЕЙСТВИЕ  : нажми R / F5 — перезапуск LLM-движка (shifter-780m)"))
     elif phase == "RESTARTING":
-        lines.append(("phase_loading", " СОСТОЯНИЕ : RESTARTING — перезапуск сервиса..."))
+        lines.append(("phase_loading", " СОСТОЯНИЕ : RESTARTING — перезапуск LLM-движка (shifter-780m)..."))
     elif phase == "PREFILL" and p:
         lines.append(("phase_prefill", " СОСТОЯНИЕ : PREFILL (обработка промпта)"))
         lines.append(("detail", f" ТОКЕНЫ    : {p['done']}/{p['total']} ({p['pct']}%)  {progress_bar(p['pct'])}"))
@@ -807,7 +807,7 @@ def main_curses():
                 elif kind == "event":
                     attr = curses.A_DIM
                 safe_add(scr, i, 0, text, attr)
-            safe_add(scr, curses.LINES - 1, 0, " q — выход | R / F5 — перезапустить сервис | обновление 4 раза/с", curses.A_REVERSE if colors else curses.A_DIM)
+            safe_add(scr, curses.LINES - 1, 0, " q — выход | R / F5 — рестарт LLM-движка (shifter-780m) | обновление 4 раза/с", curses.A_REVERSE if colors else curses.A_DIM)
             scr.refresh()
     try:
         curses.wrapper(run)

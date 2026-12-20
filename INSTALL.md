@@ -41,7 +41,7 @@ ln -sf /usr/local/bin/shifter-tui /usr/bin/shifter-tui
 shifter-tui
 ```
 
-Выход — клавиша `q`. Перезапуск сервиса из TUI — `R` или `F5`.
+Выход — клавиша `q`. Перезапуск LLM-движка (shifter-780m) из TUI — `R` или `F5`.
 
 Быстрая проверка без curses:
 

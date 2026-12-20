@@ -31,7 +31,7 @@ TUI-монитор для [shifter-780m](https://github.com/busterwood/shifter-7
 - **Последний завершённый запрос:** prompt tokens, реально префиленные токены, cache hit/miss, скорость prefill и генерации, MTP.
 - **События:** таблица последних строк `journalctl` с колонками `ВРЕМЯ | ТИП | ТОКЕНЫ | СКОРОСТЬ tok/s | ПРОШЛО | MTP ср/rnd | ДЕТАЛИ`.
 - **Автодетект зависания:** если при `PREFILL`/`DECODE` нет прогресса дольше 10 с (настраивается `SHIFTER_TUI_HANG_TIMEOUT`), статус меняется на `HUNG`, показываются последний отчёт, GPU и `TCP Send-Q` зависшего соединения.
-- **Перезапуск сервиса из TUI:** клавиша `R` или `F5` (выполняет `systemctl restart shifter-780m`).
+- **Перезапуск LLM-движка (shifter-780m) из TUI:** клавиша `R` или `F5` (выполняет `systemctl restart shifter-780m`).
 - `shifter-tui --once` — разовый текстовый снимок без curses.
 
 ## Пример экрана
@@ -101,7 +101,7 @@ SHIFTER_TUI_HANG_TIMEOUT=20 shifter-tui
 
 Клавиши:
 - `q` — выход
-- `R` / `F5` — перезапустить сервис `shifter-780m`
+- `R` / `F5` — перезапуск LLM-движка (shifter-780m)
 
 ## Структура
 
