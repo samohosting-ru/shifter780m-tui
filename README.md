@@ -55,6 +55,9 @@ TUI-монитор для [shifter-780m](https://github.com/busterwood/shifter-7
 
 ## Установка
 
+Краткая пошаговая инструкция: [INSTALL.md](INSTALL.md).
+
+
 Требования: Linux с systemd и `journalctl`, Python 3 с `curses` (стандартная библиотека), сервис `shifter-780m`.
 
 ```bash
