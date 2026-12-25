@@ -49,9 +49,9 @@ shifter-tui
 shifter-tui --once
 ```
 
-## Если сервис ещё не патчился для живого прогресса decode
+## Если движок ещё не патчился для живого прогресса decode
 
-По желанию примени патч в репозитории shifter-780m:
+Для актуального upstream (`shifter_serve`) примени патч `shifter_serve/engine.py` в репозитории shifter-780m:
 
 ```bash
 cd /opt/shifter-780m
@@ -59,7 +59,7 @@ git apply /path/to/shifter780m-tui/patches/serve-decode-progress.patch
 systemctl restart shifter-780m
 ```
 
-Без патча TUI тоже работает, но покажет только prefill и итог запроса без промежуточного `decode:`.
+Патч рассчитан на актуальный upstream (`39d3646` и новее); в старых версиях до рефакторинга тот же код добавлялся в `serve.py`. Без патча TUI тоже работает, но покажет только prefill и итог запроса без промежуточного `decode:`.
 
 ## Запуск с другой машины по SSH
 

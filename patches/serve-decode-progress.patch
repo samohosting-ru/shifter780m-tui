@@ -1,7 +1,9 @@
---- a/serve.py
-+++ b/serve.py
-@@ -1004,6 +1004,20 @@
-         self.call(op="begin", stop=list(self.eos), **sampling)
+diff --git a/shifter_serve/engine.py b/shifter_serve/engine.py
+index c0cac19..abaed84 100644
+--- a/shifter_serve/engine.py
++++ b/shifter_serve/engine.py
+@@ -1108,6 +1108,20 @@ class Engine:
+         self.call(op="begin", stop=list(self.eos), **sampling, **({"grammar": grammar} if grammar else {}))
          emitted = rounds = accepted = drafted = 0
          use_spec = self.spec_k > 0 and allow_spec
 +        dec_t0 = time.time()
@@ -21,7 +23,7 @@
  
          def spec_round(cap):
              nonlocal rounds, accepted, drafted
-@@ -1025,6 +1039,7 @@
+@@ -1129,6 +1143,7 @@ class Engine:
                  if use_spec and force is None and left >= 2:
                      for tok, c in spec_round(min(max_tokens - emitted, left - 1)):
                          emitted += 1
@@ -29,7 +31,7 @@
                          yield tok, c
                          if not c:
                              return
-@@ -1033,6 +1048,7 @@
+@@ -1137,6 +1152,7 @@ class Engine:
                      if msg["consumed"]:
                          self.tokens.append(msg["tok"])
                      emitted += 1
@@ -37,7 +39,7 @@
                      yield msg["tok"], msg["consumed"]
                      if not msg["consumed"]:
                          return
-@@ -1042,6 +1058,7 @@
+@@ -1146,6 +1162,7 @@ class Engine:
              while emitted < max_tokens:
                  for tok, c in spec_round(max_tokens - emitted):
                      emitted += 1
@@ -45,7 +47,7 @@
                      yield (tok, c) if reasoning_budget is not None else tok
                      if not c:
                          return
-@@ -1051,6 +1068,7 @@
+@@ -1155,6 +1172,7 @@ class Engine:
                  if msg["consumed"]:
                      self.tokens.append(msg["tok"])
                  emitted += 1

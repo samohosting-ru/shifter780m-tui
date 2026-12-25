@@ -77,7 +77,7 @@ ENGRAM = "/opt/shifter-780m/models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
 
 ### Патч для живого прогресса decode
 
-Стандартный `serve.py` shifter-780m пишет в лог только prefill и итог запроса. Для живых строк `decode:` (и статуса `DECODE` в TUI) примените патч:
+В актуальном upstream (после рефакторинга `serve.py` в пакет `shifter_serve`) движок пишет в лог только prefill и итог запроса. Для живых строк `decode:` (и статуса `DECODE` в TUI) примените патч к `shifter_serve/engine.py`:
 
 ```bash
 cd /opt/shifter-780m
@@ -85,7 +85,7 @@ git apply /path/to/shifter780m-tui/patches/serve-decode-progress.patch
 systemctl restart shifter-780m
 ```
 
-Без патча TUI продолжит работать, но покажет prefill и итоговый `chat:` без промежуточного прогресса генерации.
+Патч рассчитан на актуальный upstream (`39d3646` и новее); в старых версиях до рефакторинга тот же код добавлялся в `serve.py`. Без патча TUI продолжит работать, но покажет prefill и итоговый `chat:` без промежуточного прогресса генерации.
 
 ## Использование
 
